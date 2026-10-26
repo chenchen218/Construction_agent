@@ -1,0 +1,80 @@
+{
+  "name": "kitchen_bath_demo",
+  "description": "Kitchen 10x12 @ $3.50 +10% waste; Bath 5x8 @ $8.00 +10% waste.",
+  "request": {
+    "currency": "USD",
+    "assemblies": [{"id": "project", "name": "Project floors"}],
+    "materials": [
+      {
+        "id": "mat_kitchen",
+        "name": "Kitchen flooring",
+        "unit_price": 3.5,
+        "price_unit": "USD/sqft",
+        "quantity_kind": "area",
+        "waste_fraction": 0.1
+      },
+      {
+        "id": "mat_bath",
+        "name": "Bath flooring",
+        "unit_price": 8.0,
+        "price_unit": "USD/sqft",
+        "quantity_kind": "area",
+        "waste_fraction": 0.1
+      }
+    ],
+    "spaces": [
+      {
+        "id": "kitchen",
+        "name": "Kitchen",
+        "polygon": [[0, 0], [10, 0], [10, 12], [0, 12]],
+        "material_id": "mat_kitchen",
+        "length_unit": "ft",
+        "assembly_id": "project"
+      },
+      {
+        "id": "bath",
+        "name": "Bath",
+        "polygon": [[12, 0], [17, 0], [17, 8], [12, 8]],
+        "material_id": "mat_bath",
+        "length_unit": "ft",
+        "assembly_id": "project"
+      }
+    ]
+  },
+  "expected": {
+    "total_area": 160.0,
+    "total_volume": 0.0,
+    "total_cost": 814.0,
+    "area_unit": "sq ft",
+    "volume_unit": "cu ft",
+    "currency": "USD",
+    "line_items": [
+      {
+        "space_id": "kitchen",
+        "raw_quantity": 120.0,
+        "extended_quantity": 132.0,
+        "cost": 462.0,
+        "quantity_unit": "sq ft"
+      },
+      {
+        "space_id": "bath",
+        "raw_quantity": 40.0,
+        "extended_quantity": 44.0,
+        "cost": 352.0,
+        "quantity_unit": "sq ft"
+      }
+    ],
+    "assemblies": [
+      {
+        "assembly_id": "project",
+        "line_item_count": 2,
+        "total_area": 160.0,
+        "total_cost": 814.0
+      }
+    ]
+  },
+  "tolerances": {
+    "rel": 1e-12,
+    "abs": 1e-9
+  }
+}

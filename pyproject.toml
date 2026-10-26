@@ -16,7 +16,12 @@ dependencies = [
 [project.optional-dependencies]
 dev = [
     "pytest>=8.0",
+    "hypothesis>=6.100",
 ]
+
+[tool.hypothesis]
+# Keep property suites deterministic and CI-friendly by default.
+max_examples = 80
 
 [project.scripts]
 workbench = "workbench.__main__:main"
@@ -24,6 +29,9 @@ workbench = "workbench.__main__:main"
 [tool.setuptools.packages.find]
 where = ["."]
 include = ["engine*", "workbench*"]
+
+[tool.setuptools.package-data]
+engine = ["native/*"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

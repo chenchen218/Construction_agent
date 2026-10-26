@@ -1,0 +1,50 @@
+{
+  "name": "triangle_precision",
+  "description": "Right triangle 3-4-5 legs: area exactly 6; price $2.25; 5% waste.",
+  "request": {
+    "currency": "USD",
+    "assemblies": [],
+    "materials": [
+      {
+        "id": "finish",
+        "name": "Finish",
+        "unit_price": 2.25,
+        "price_unit": "USD/sqft",
+        "quantity_kind": "area",
+        "waste_fraction": 0.05
+      }
+    ],
+    "spaces": [
+      {
+        "id": "tri",
+        "name": "Triangle",
+        "polygon": [[0, 0], [3, 0], [0, 4]],
+        "material_id": "finish",
+        "length_unit": "ft",
+        "assembly_id": null
+      }
+    ]
+  },
+  "expected": {
+    "total_area": 6.0,
+    "total_volume": 0.0,
+    "total_cost": 14.175,
+    "area_unit": "sq ft",
+    "volume_unit": "cu ft",
+    "currency": "USD",
+    "line_items": [
+      {
+        "space_id": "tri",
+        "raw_quantity": 6.0,
+        "extended_quantity": 6.3,
+        "cost": 14.175,
+        "quantity_unit": "sq ft"
+      }
+    ],
+    "assemblies": []
+  },
+  "tolerances": {
+    "rel": 1e-12,
+    "abs": 1e-9
+  }
+}

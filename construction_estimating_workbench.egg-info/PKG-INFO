@@ -8,6 +8,7 @@ Requires-Dist: numpy>=1.26
 Requires-Dist: PySide6>=6.6
 Provides-Extra: dev
 Requires-Dist: pytest>=8.0; extra == "dev"
+Requires-Dist: hypothesis>=6.100; extra == "dev"
 
 # Construction Estimating Visualization Workbench (slice)
 
@@ -105,3 +106,4 @@ If this environment has no graphical display, the GUI still installs and runs
 wherever `DISPLAY` (or equivalent) is available; use `pytest` to verify the
 engine without a display. When a display is available, a demo screenshot may be
 saved under the Project store `media/room-flooring-demo.png` (Context backup).
+# Construction_agent

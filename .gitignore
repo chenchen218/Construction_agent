@@ -1,0 +1,16 @@
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.hypothesis/
+*.egg-info/
+dist/
+build/
+engine/native/libshoelace.*
+engine/native/*.dll
+engine/native/*.so
+engine/native/*.dylib
+benchmarks/last_result*.json
+*.sqlite
+data/
+.DS_Store

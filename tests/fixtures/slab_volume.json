@@ -1,0 +1,52 @@
+{
+  "name": "slab_volume",
+  "description": "10x12 ft plan slab, 0.5 ft thick, $4/cuft, no waste.",
+  "request": {
+    "currency": "USD",
+    "assemblies": [],
+    "materials": [
+      {
+        "id": "concrete",
+        "name": "Concrete",
+        "unit_price": 4.0,
+        "price_unit": "USD/cuft",
+        "quantity_kind": "volume",
+        "waste_fraction": 0.0,
+        "thickness": 0.5,
+        "thickness_unit": "ft"
+      }
+    ],
+    "spaces": [
+      {
+        "id": "slab",
+        "name": "Garage slab",
+        "polygon": [[0, 0], [10, 0], [10, 12], [0, 12]],
+        "material_id": "concrete",
+        "length_unit": "ft",
+        "assembly_id": null
+      }
+    ]
+  },
+  "expected": {
+    "total_area": 120.0,
+    "total_volume": 60.0,
+    "total_cost": 240.0,
+    "area_unit": "sq ft",
+    "volume_unit": "cu ft",
+    "currency": "USD",
+    "line_items": [
+      {
+        "space_id": "slab",
+        "raw_quantity": 60.0,
+        "extended_quantity": 60.0,
+        "cost": 240.0,
+        "quantity_unit": "cu ft"
+      }
+    ],
+    "assemblies": []
+  },
+  "tolerances": {
+    "rel": 1e-12,
+    "abs": 1e-9
+  }
+}
