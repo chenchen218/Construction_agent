@@ -6,7 +6,7 @@ from dataclasses import dataclass, field
 
 import numpy as np
 
-from engine.geometry import polygon_area
+from engine.geometry import Kernel
 from engine.models import (
     Assembly,
     AssemblyBreakdown,
@@ -18,6 +18,8 @@ from engine.models import (
     Space,
     ValidationIssue,
 )
+from engine.packing import pack_polygons
+from engine.parallel import compute_section_rows
 from engine.units import (
     AREA_LABEL,
     PRICE_QUANTITY,
@@ -176,14 +178,18 @@ def estimate_project(
     *,
     parallel: bool = False,
     workers: int | None = None,
+    kernel: Kernel = "auto",
+    min_spaces_for_pool: int = 1_000,
 ) -> ProjectEstimateResult | EstimateFailure:
     """Convert spaces + material rules into quantities, assemblies, and cost.
 
     Each space contributes one line item. Waste expands billable quantity.
     Volume materials require a positive thickness in length units.
 
-    When ``parallel=True``, plan areas are computed via packed shared-memory
-    arrays and a process pool (see ``engine.parallel``).
+    ``kernel`` picks the geometry/cost kernel (``auto`` → C++ when built).
+    When ``parallel=True`` and there are at least ``min_spaces_for_pool``
+    spaces, each assembly section runs in a process-pool worker over
+    shared-memory arrays (see ``engine.parallel``).
     """
     issues: list[ValidationIssue] = []
 
@@ -393,47 +399,58 @@ def estimate_project(
     if issues:
         return EstimateFailure(issues=tuple(issues))
 
-    # Plan areas: serial per-polygon or packed process-pool batch.
-    polygons = [coords for _, coords, _ in parsed_spaces]
-    if parallel and polygons:
-        from engine.parallel import compute_areas_parallel
+    # Quantities + cost per space: one fused kernel pass, optionally split into
+    # per-assembly sections across a process pool (see ``engine.parallel``).
+    packed = pack_polygons([coords for _, coords, _ in parsed_spaces])
+    mats = [materials_by_id[space.material_id] for space, _, _ in parsed_spaces]
+    section_codes: dict[str | None, int] = {}
+    section_ids = np.asarray(
+        [
+            section_codes.setdefault(space.assembly_id, len(section_codes))
+            for space, _, _ in parsed_spaces
+        ],
+        dtype=np.int64,
+    )
+    rows = compute_section_rows(
+        packed,
+        section_ids=section_ids,
+        kind=np.asarray(
+            [1 if m.quantity_kind == "volume" else 0 for m in mats], dtype=np.int8
+        ),
+        thickness=np.asarray(
+            [float(m.thickness) if m.thickness is not None else 0.0 for m in mats],
+            dtype=np.float64,
+        ),
+        waste=np.asarray([float(m.waste_fraction) for m in mats], dtype=np.float64),
+        unit_price=np.asarray([float(m.unit_price) for m in mats], dtype=np.float64),
+        parallel=parallel,
+        workers=workers,
+        kernel=kernel,
+        min_spaces_for_pool=min_spaces_for_pool,
+    )
 
-        plan_areas = compute_areas_parallel(polygons, workers=workers)
-    else:
-        plan_areas = np.asarray(
-            [polygon_area(coords) for coords in polygons], dtype=np.float64
+    degenerate = np.flatnonzero(rows[:, 0] <= 0.0)
+    if degenerate.size:
+        space = parsed_spaces[int(degenerate[0])][0]
+        return EstimateFailure(
+            issues=(
+                ValidationIssue(
+                    code="degenerate_polygon",
+                    message=(
+                        f"space {space.id!r}: polygon has zero area "
+                        "(points are collinear or coincident)."
+                    ),
+                ),
+            )
         )
 
     line_items: list[CostLineItem] = []
-    for (space, _coords, length_canon), plan_area in zip(
-        parsed_spaces, plan_areas, strict=True
+    for (space, _coords, length_canon), mat, row in zip(
+        parsed_spaces, mats, rows.tolist(), strict=True
     ):
-        mat = materials_by_id[space.material_id]
-        if plan_area <= 0.0:
-            return EstimateFailure(
-                issues=(
-                    ValidationIssue(
-                        code="degenerate_polygon",
-                        message=(
-                            f"space {space.id!r}: polygon has zero area "
-                            "(points are collinear or coincident)."
-                        ),
-                    ),
-                )
-            )
-
+        plan_area, perimeter, raw_qty, extended, cost = row
         price_canon = normalize_price_unit(mat.price_unit)
         assert price_canon is not None
-
-        if mat.quantity_kind == "area":
-            raw_qty = float(plan_area)
-        else:
-            assert mat.thickness is not None
-            # Thickness already validated in same length family (ft).
-            raw_qty = float(plan_area) * float(mat.thickness)
-
-        extended = raw_qty * (1.0 + float(mat.waste_fraction))
-        cost = extended * float(mat.unit_price)
         asm = (
             assemblies_by_id.get(space.assembly_id)
             if space.assembly_id is not None
@@ -456,8 +473,10 @@ def estimate_project(
                 cost=cost,
                 assembly_id=space.assembly_id,
                 assembly_name=asm.name if asm else None,
-                plan_area=float(plan_area),
+                plan_area=plan_area,
                 area_unit=AREA_LABEL[length_canon],
+                plan_perimeter=perimeter,
+                perimeter_unit=length_canon,
             )
         )
 

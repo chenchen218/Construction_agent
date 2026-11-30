@@ -28,7 +28,7 @@ def build() -> Path:
     out = OUT_DIR / library_name()
     system = platform.system()
     default_cxx = "clang++" if system == "Darwin" else "c++"
-    cxx = os.environ.get("CXX", default_cxx)
+    cxx = os.environ.get("CXX") or default_cxx
 
     if system == "Darwin":
         cmd = [

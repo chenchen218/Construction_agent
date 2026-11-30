@@ -1,6 +1,12 @@
-"""Versioned estimate store: save, list, load, delete, diff."""
+"""Versioned estimate store: save, list, load, delete, diff, query cache.
+
+Store tests run against SQLite always and against PostgreSQL when
+``ESTIMATES_TEST_DATABASE_URL`` points at a disposable database.
+"""
 
 from __future__ import annotations
+
+import os
 
 import pytest
 
@@ -11,7 +17,25 @@ from engine import (
     Space,
     estimate_project,
 )
-from workbench.versions import EstimateVersionStore
+from workbench.versions import EstimateVersionStore, QueryCache
+
+PG_URL = os.environ.get("ESTIMATES_TEST_DATABASE_URL")
+
+
+@pytest.fixture(params=["sqlite", "postgres"])
+def store(request, tmp_path):
+    if request.param == "sqlite":
+        s = EstimateVersionStore(tmp_path / "est.sqlite")
+    else:
+        if not PG_URL:
+            pytest.skip("ESTIMATES_TEST_DATABASE_URL not set")
+        import psycopg
+
+        with psycopg.connect(PG_URL, autocommit=True) as conn:
+            conn.execute("DROP TABLE IF EXISTS estimate_line_items, estimate_versions")
+        s = EstimateVersionStore(PG_URL)
+    yield s
+    s.close()
 
 
 def _rect(w: float, h: float) -> list[list[float]]:
@@ -57,8 +81,7 @@ def _estimate_kitchen_bath(
     return result
 
 
-def test_save_list_get_delete(tmp_path):
-    store = EstimateVersionStore(tmp_path / "est.sqlite")
+def test_save_list_get_delete(store):
     result = _estimate_kitchen_bath()
     summary = store.save(result, project_id="demo", label="baseline")
     assert summary.id >= 1
@@ -81,8 +104,7 @@ def test_save_list_get_delete(tmp_path):
     assert store.list_versions("demo") == []
 
 
-def test_diff_detects_price_change(tmp_path):
-    store = EstimateVersionStore(tmp_path / "est.sqlite")
+def test_diff_detects_price_change(store):
     v1 = store.save(_estimate_kitchen_bath(kitchen_price=3.5), label="v1")
     v2 = store.save(_estimate_kitchen_bath(kitchen_price=4.0), label="v2")
     diff = store.diff(v1.id, v2.id)
@@ -97,8 +119,7 @@ def test_diff_detects_price_change(tmp_path):
     assert "Δ total cost" in text
 
 
-def test_diff_added_and_removed_spaces(tmp_path):
-    store = EstimateVersionStore(tmp_path / "est.sqlite")
+def test_diff_added_and_removed_spaces(store):
     base = estimate_project(
         ProjectEstimateRequest(
             spaces=[
@@ -143,3 +164,53 @@ def test_diff_added_and_removed_spaces(tmp_path):
     reverse = store.diff(new.id, old.id)
     rev = {line.space_id: line.status for line in reverse.lines}
     assert rev["b"] == "removed"
+
+
+def test_reads_are_cached_and_writes_invalidate(store):
+    v1 = store.save(_estimate_kitchen_bath(), project_id="p", label="v1")
+    store.cache.hits = store.cache.misses = 0
+
+    first = store.list_versions("p")
+    again = store.list_versions("p")
+    assert first == again
+    assert (store.cache.hits, store.cache.misses) == (1, 1)
+
+    # save() already loaded v1, so every read below is served from cache.
+    store.get(v1.id)
+    store.get(v1.id)
+    store.diff(v1.id, v1.id)
+    assert (store.cache.hits, store.cache.misses) == (5, 1)
+
+    store.save(_estimate_kitchen_bath(kitchen_price=4.0), project_id="p", label="v2")
+    assert [s.label for s in store.list_versions("p")] == ["v2", "v1"]
+
+    store.delete(v1.id)
+    assert [s.label for s in store.list_versions("p")] == ["v2"]
+    assert store.get(v1.id) is None
+
+
+def test_query_cache_ttl_and_lru():
+    clock = [0.0]
+    cache = QueryCache(max_entries=2, ttl_s=10.0)
+    import workbench.versions as versions
+
+    real_monotonic = versions.time.monotonic
+    versions.time.monotonic = lambda: clock[0]
+    try:
+        loads: list[str] = []
+
+        def loader(key: str):
+            return lambda: loads.append(key) or key
+
+        cache.get_or_load("a", loader("a"))
+        cache.get_or_load("b", loader("b"))
+        cache.get_or_load("a", loader("a"))
+        cache.get_or_load("c", loader("c"))  # evicts least-recent "b"
+        cache.get_or_load("b", loader("b"))
+        assert loads == ["a", "b", "c", "b"]
+
+        clock[0] = 11.0
+        cache.get_or_load("b", loader("b"))  # expired
+        assert loads[-1] == "b" and len(loads) == 5
+    finally:
+        versions.time.monotonic = real_monotonic

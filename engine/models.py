@@ -75,6 +75,8 @@ class CostLineItem:
     assembly_name: str | None = None
     plan_area: float = 0.0
     area_unit: str = "sq ft"
+    plan_perimeter: float = 0.0
+    perimeter_unit: str = "ft"
 
 
 @dataclass(frozen=True)

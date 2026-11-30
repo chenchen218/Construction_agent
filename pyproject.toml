@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "construction-estimating-workbench"
 version = "0.1.0"
-description = "Thin vertical slice: room polygon → floor area & cost (workbench + engine)."
+description = "Desktop estimating workbench (PySide6/OpenGL) + parallel geometry and cost engine (C++ kernels, process pools)."
 readme = "README.md"
 requires-python = ">=3.11"
 dependencies = [
@@ -14,9 +14,13 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
+postgres = [
+    "psycopg[binary]>=3.1",
+]
 dev = [
     "pytest>=8.0",
     "hypothesis>=6.100",
+    "psycopg[binary]>=3.1",
 ]
 
 [tool.hypothesis]

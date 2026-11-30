@@ -1,25 +1,30 @@
-"""SQLite-backed versioned cost estimates with line-item diffs."""
+"""Versioned cost estimates (PostgreSQL or SQLite) with line-item diffs."""
 
 from __future__ import annotations
 
+import os
+import sqlite3
+import time
+from collections import OrderedDict
+from collections.abc import Hashable, Mapping
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Literal
-
-import sqlite3
+from typing import Any, Callable, Literal, TypeVar
 
 from engine.models import CostLineItem, ProjectEstimateResult
 
-_SCHEMA = """
+DATABASE_URL_ENV = "ESTIMATES_DATABASE_URL"
+
+_SCHEMA_TEMPLATE = """
 CREATE TABLE IF NOT EXISTS estimate_versions (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    id {pk},
     project_id TEXT NOT NULL,
     label TEXT NOT NULL,
     created_at TEXT NOT NULL,
-    total_cost REAL NOT NULL,
-    total_area REAL NOT NULL,
-    total_volume REAL NOT NULL,
+    total_cost {real} NOT NULL,
+    total_area {real} NOT NULL,
+    total_volume {real} NOT NULL,
     area_unit TEXT NOT NULL,
     volume_unit TEXT NOT NULL,
     currency TEXT NOT NULL,
@@ -27,21 +32,21 @@ CREATE TABLE IF NOT EXISTS estimate_versions (
 );
 
 CREATE TABLE IF NOT EXISTS estimate_line_items (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    version_id INTEGER NOT NULL REFERENCES estimate_versions(id) ON DELETE CASCADE,
+    id {pk},
+    version_id {fk} NOT NULL REFERENCES estimate_versions(id) ON DELETE CASCADE,
     space_id TEXT NOT NULL,
     space_name TEXT NOT NULL,
     material_id TEXT NOT NULL,
     material_name TEXT NOT NULL,
     quantity_kind TEXT NOT NULL,
-    raw_quantity REAL NOT NULL,
-    waste_fraction REAL NOT NULL,
-    extended_quantity REAL NOT NULL,
+    raw_quantity {real} NOT NULL,
+    waste_fraction {real} NOT NULL,
+    extended_quantity {real} NOT NULL,
     quantity_unit TEXT NOT NULL,
-    unit_price REAL NOT NULL,
+    unit_price {real} NOT NULL,
     price_unit TEXT NOT NULL,
-    cost REAL NOT NULL,
-    plan_area REAL NOT NULL,
+    cost {real} NOT NULL,
+    plan_area {real} NOT NULL,
     area_unit TEXT NOT NULL,
     assembly_id TEXT,
     assembly_name TEXT
@@ -52,6 +57,52 @@ CREATE INDEX IF NOT EXISTS idx_versions_project
 CREATE INDEX IF NOT EXISTS idx_lines_version
     ON estimate_line_items(version_id);
 """
+
+_SQLITE_SCHEMA = _SCHEMA_TEMPLATE.format(
+    pk="INTEGER PRIMARY KEY AUTOINCREMENT", fk="INTEGER", real="REAL"
+)
+# Postgres REAL is float4; costs need float8.
+_POSTGRES_SCHEMA = _SCHEMA_TEMPLATE.format(
+    pk="BIGSERIAL PRIMARY KEY", fk="BIGINT", real="DOUBLE PRECISION"
+)
+
+_T = TypeVar("_T")
+
+
+class QueryCache:
+    """Small LRU + TTL cache for read queries, invalidated on writes.
+
+    Entries are scoped to one store instance, so writes made through another
+    process are picked up once ``ttl_s`` expires.
+    """
+
+    def __init__(self, max_entries: int = 128, ttl_s: float = 30.0):
+        self.max_entries = max_entries
+        self.ttl_s = ttl_s
+        self.hits = 0
+        self.misses = 0
+        self._entries: OrderedDict[Hashable, tuple[float, Any]] = OrderedDict()
+
+    def get_or_load(self, key: Hashable, load: Callable[[], _T]) -> _T:
+        now = time.monotonic()
+        entry = self._entries.get(key)
+        if entry is not None and now - entry[0] <= self.ttl_s:
+            self._entries.move_to_end(key)
+            self.hits += 1
+            return entry[1]
+        self.misses += 1
+        value = load()
+        self._entries[key] = (now, value)
+        self._entries.move_to_end(key)
+        while len(self._entries) > self.max_entries:
+            self._entries.popitem(last=False)
+        return value
+
+    def clear(self) -> None:
+        self._entries.clear()
+
+    def __len__(self) -> int:
+        return len(self._entries)
 
 
 @dataclass(frozen=True)
@@ -133,20 +184,71 @@ def default_db_path() -> Path:
     return Path(__file__).resolve().parents[1] / "data" / "estimates.sqlite"
 
 
+def is_postgres_url(target: str | Path) -> bool:
+    return isinstance(target, str) and target.startswith(
+        ("postgresql://", "postgres://")
+    )
+
+
 class EstimateVersionStore:
-    """Persist estimate snapshots and compute diffs between versions."""
+    """Persist estimate snapshots and compute diffs between versions.
 
-    def __init__(self, path: str | Path | None = None):
-        self.path = Path(path) if path is not None else default_db_path()
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        with self._connect() as conn:
-            conn.executescript(_SCHEMA)
+    ``target`` is a SQLite file path or a ``postgresql://`` URL. When omitted,
+    ``$ESTIMATES_DATABASE_URL`` is used if set, else ``data/estimates.sqlite``.
+    Reads (version lists and loaded versions) go through a ``QueryCache``.
+    """
 
-    def _connect(self) -> sqlite3.Connection:
-        conn = sqlite3.connect(self.path)
-        conn.row_factory = sqlite3.Row
-        conn.execute("PRAGMA foreign_keys = ON")
-        return conn
+    _LINE_COLUMNS = (
+        "version_id, space_id, space_name, material_id, material_name, "
+        "quantity_kind, raw_quantity, waste_fraction, extended_quantity, "
+        "quantity_unit, unit_price, price_unit, cost, plan_area, area_unit, "
+        "assembly_id, assembly_name"
+    )
+
+    def __init__(
+        self,
+        target: str | Path | None = None,
+        *,
+        cache: QueryCache | None = None,
+    ):
+        if target is None:
+            target = os.environ.get(DATABASE_URL_ENV) or default_db_path()
+        self.cache = cache if cache is not None else QueryCache()
+        self.backend: Literal["sqlite", "postgres"]
+        if is_postgres_url(target):
+            import psycopg
+            from psycopg.rows import dict_row
+
+            self.backend = "postgres"
+            self.url = str(target)
+            self.path = None
+            self._conn: Any = psycopg.connect(self.url, row_factory=dict_row)
+            self._conn.execute(_POSTGRES_SCHEMA)
+        else:
+            self.backend = "sqlite"
+            self.url = None
+            self.path = Path(target)
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            self._conn = sqlite3.connect(self.path)
+            self._conn.row_factory = sqlite3.Row
+            self._conn.execute("PRAGMA foreign_keys = ON")
+            self._conn.executescript(_SQLITE_SCHEMA)
+        self._conn.commit()
+
+    def close(self) -> None:
+        self._conn.close()
+
+    def __enter__(self) -> EstimateVersionStore:
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        self.close()
+
+    def _sql(self, query: str) -> str:
+        return query.replace("?", "%s") if self.backend == "postgres" else query
+
+    def _execute(self, query: str, params: tuple = ()):
+        return self._conn.execute(self._sql(query), params)
 
     def save(
         self,
@@ -159,13 +261,14 @@ class EstimateVersionStore:
         created = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
         if label is None or not label.strip():
             label = f"Estimate {created}"
-        with self._connect() as conn:
-            cur = conn.execute(
+        try:
+            row = self._execute(
                 """
                 INSERT INTO estimate_versions (
                     project_id, label, created_at, total_cost, total_area,
                     total_volume, area_unit, volume_unit, currency, notes
                 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                RETURNING id
                 """,
                 (
                     project_id,
@@ -179,97 +282,115 @@ class EstimateVersionStore:
                     result.currency,
                     notes,
                 ),
+            ).fetchone()
+            version_id = int(row["id"])
+            placeholders = ", ".join(["?"] * 17)
+            insert_line = self._sql(
+                f"INSERT INTO estimate_line_items ({self._LINE_COLUMNS}) "
+                f"VALUES ({placeholders})"
             )
-            version_id = int(cur.lastrowid)
-            for item in result.line_items:
-                self._insert_line(conn, version_id, item)
-            conn.commit()
+            cur = self._conn.cursor()
+            cur.executemany(
+                insert_line,
+                [self._line_params(version_id, item) for item in result.line_items],
+            )
+            self._conn.commit()
+        except Exception:
+            self._conn.rollback()
+            raise
+        self.cache.clear()
         loaded = self.get(version_id)
         assert loaded is not None
         return loaded.summary
 
-    def _insert_line(
-        self, conn: sqlite3.Connection, version_id: int, item: CostLineItem
-    ) -> None:
-        conn.execute(
-            """
-            INSERT INTO estimate_line_items (
-                version_id, space_id, space_name, material_id, material_name,
-                quantity_kind, raw_quantity, waste_fraction, extended_quantity,
-                quantity_unit, unit_price, price_unit, cost, plan_area, area_unit,
-                assembly_id, assembly_name
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            """,
-            (
-                version_id,
-                item.space_id,
-                item.space_name,
-                item.material_id,
-                item.material_name,
-                item.quantity_kind,
-                float(item.raw_quantity),
-                float(item.waste_fraction),
-                float(item.extended_quantity),
-                item.quantity_unit,
-                float(item.unit_price),
-                item.price_unit,
-                float(item.cost),
-                float(item.plan_area),
-                item.area_unit,
-                item.assembly_id,
-                item.assembly_name,
-            ),
+    @staticmethod
+    def _line_params(version_id: int, item: CostLineItem) -> tuple:
+        return (
+            version_id,
+            item.space_id,
+            item.space_name,
+            item.material_id,
+            item.material_name,
+            item.quantity_kind,
+            float(item.raw_quantity),
+            float(item.waste_fraction),
+            float(item.extended_quantity),
+            item.quantity_unit,
+            float(item.unit_price),
+            item.price_unit,
+            float(item.cost),
+            float(item.plan_area),
+            item.area_unit,
+            item.assembly_id,
+            item.assembly_name,
         )
 
     def list_versions(self, project_id: str = "default") -> list[VersionSummary]:
-        with self._connect() as conn:
-            rows = conn.execute(
-                """
-                SELECT v.*,
-                       (SELECT COUNT(*) FROM estimate_line_items li
-                        WHERE li.version_id = v.id) AS line_count
-                FROM estimate_versions v
-                WHERE v.project_id = ?
-                ORDER BY v.id DESC
-                """,
-                (project_id,),
-            ).fetchall()
-        return [self._summary_from_row(row) for row in rows]
+        return list(
+            self.cache.get_or_load(
+                ("list", project_id), lambda: self._load_versions(project_id)
+            )
+        )
+
+    def _load_versions(self, project_id: str) -> tuple[VersionSummary, ...]:
+        rows = self._execute(
+            """
+            SELECT v.*,
+                   (SELECT COUNT(*) FROM estimate_line_items li
+                    WHERE li.version_id = v.id) AS line_count
+            FROM estimate_versions v
+            WHERE v.project_id = ?
+            ORDER BY v.id DESC
+            """,
+            (project_id,),
+        ).fetchall()
+        self._conn.commit()
+        return tuple(self._summary_from_row(row) for row in rows)
 
     def get(self, version_id: int) -> StoredVersion | None:
-        with self._connect() as conn:
-            row = conn.execute(
-                """
-                SELECT v.*,
-                       (SELECT COUNT(*) FROM estimate_line_items li
-                        WHERE li.version_id = v.id) AS line_count
-                FROM estimate_versions v
-                WHERE v.id = ?
-                """,
-                (version_id,),
-            ).fetchone()
-            if row is None:
-                return None
-            lines = conn.execute(
-                """
-                SELECT * FROM estimate_line_items
-                WHERE version_id = ?
-                ORDER BY id
-                """,
-                (version_id,),
-            ).fetchall()
+        return self.cache.get_or_load(
+            ("version", version_id), lambda: self._load_version(version_id)
+        )
+
+    def _load_version(self, version_id: int) -> StoredVersion | None:
+        row = self._execute(
+            """
+            SELECT v.*,
+                   (SELECT COUNT(*) FROM estimate_line_items li
+                    WHERE li.version_id = v.id) AS line_count
+            FROM estimate_versions v
+            WHERE v.id = ?
+            """,
+            (version_id,),
+        ).fetchone()
+        if row is None:
+            self._conn.commit()
+            return None
+        lines = self._execute(
+            """
+            SELECT * FROM estimate_line_items
+            WHERE version_id = ?
+            ORDER BY id
+            """,
+            (version_id,),
+        ).fetchall()
+        self._conn.commit()
         return StoredVersion(
             summary=self._summary_from_row(row),
             line_items=tuple(self._line_from_row(r) for r in lines),
         )
 
     def delete(self, version_id: int) -> bool:
-        with self._connect() as conn:
-            cur = conn.execute(
+        try:
+            cur = self._execute(
                 "DELETE FROM estimate_versions WHERE id = ?", (version_id,)
             )
-            conn.commit()
-            return cur.rowcount > 0
+            self._conn.commit()
+        except Exception:
+            self._conn.rollback()
+            raise
+        self.cache.clear()
+        return cur.rowcount > 0
 
     def diff(self, old_id: int, new_id: int) -> VersionDiff:
         old = self.get(old_id)
@@ -370,7 +491,7 @@ class EstimateVersionStore:
         return "\n".join(lines)
 
     @staticmethod
-    def _summary_from_row(row: sqlite3.Row) -> VersionSummary:
+    def _summary_from_row(row: Mapping[str, Any]) -> VersionSummary:
         return VersionSummary(
             id=int(row["id"]),
             project_id=row["project_id"],
@@ -387,7 +508,7 @@ class EstimateVersionStore:
         )
 
     @staticmethod
-    def _line_from_row(row: sqlite3.Row) -> StoredLineItem:
+    def _line_from_row(row: Mapping[str, Any]) -> StoredLineItem:
         return StoredLineItem(
             space_id=row["space_id"],
             space_name=row["space_name"],
