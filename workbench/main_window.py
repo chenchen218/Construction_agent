@@ -274,7 +274,10 @@ class MainWindow(QMainWindow):
         bottom.addLayout(left_col, stretch=3)
 
         right_col = QVBoxLayout()
-        versions_label = QLabel("Saved versions")
+        backend = (
+            "PostgreSQL" if self._version_store.backend == "postgres" else "SQLite"
+        )
+        versions_label = QLabel(f"Saved versions ({backend})")
         versions_label.setStyleSheet("font-weight: 600;")
         right_col.addWidget(versions_label)
         self.version_list = QListWidget()

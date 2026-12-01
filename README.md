@@ -10,15 +10,43 @@ Workbench (`workbench/`) stays UI-only. Engine (`engine/`) owns geometry, materi
 
 ```
 construction-estimating-workbench/
-  engine/          # geometry + cost API (NumPy, C++ shoelace, parallel)
+  engine/          # geometry + cost API (NumPy, C++ kernels, parallel sections)
   workbench/       # PySide6 UI (layers, undo, import, OpenGL, versions)
-  benchmarks/      # throughput bench (python serial → C++ batch)
+  benchmarks/      # end-to-end throughput benchmark
   tests/           # pytest + Hypothesis + fixtures
-  scripts/         # build_native.py (compile C++ kernel)
+  scripts/         # build_native.py, profile_engine.py, suggest_tests.py
+  .github/         # CI: test matrix, Postgres, benchmark + profile, AI tests
   Dockerfile       # engine image: build native lib + pytest
+  docker-compose.yml  # local PostgreSQL for estimate versions
   pyproject.toml
   README.md
 ```
+
+## Engine internals
+
+- **C++ kernels** (`engine/native/shoelace.cpp`, loaded via ctypes): shoelace
+  area, perimeter, and a fused per-space kernel that writes plan area,
+  perimeter, raw/extended quantity, and cost in one pass.
+- **Parallel estimate sections** (`engine/parallel.py`): spaces are grouped
+  by assembly; inputs are packed once into a `multiprocessing.shared_memory`
+  block (flat xy + offsets/counts + per-space material params). A reused
+  `ProcessPoolExecutor` runs one task per section chunk and writes rows
+  into a shared output array, so only `(start, stop)` ranges are pickled.
+- `estimate_project(request, parallel=True, kernel="auto"|"native"|"numpy"|"python")`.
+
+## Database (estimate versions)
+
+SQLite by default (`data/estimates.sqlite`). Set a Postgres URL to switch:
+
+```bash
+docker compose up -d postgres
+export ESTIMATES_DATABASE_URL=postgresql://estimates:estimates@localhost:5432/estimates
+python -m workbench        # "Saved versions (PostgreSQL)"
+```
+
+Version lists and loaded versions go through an LRU + TTL query cache that is
+cleared on save/delete. Postgres store tests run when
+`ESTIMATES_TEST_DATABASE_URL` is set (CI does this on Linux).
 
 ## Install
 
@@ -48,7 +76,7 @@ python -m workbench
 
 ## Demo
 
-A ~2-minute walkthrough that hits the main resume claims.
+A ~2-minute walkthrough of the main features.
 
 ### 0. Start
 
@@ -100,11 +128,33 @@ Demo loads **Kitchen** (10×12 ft @ $3.50) and **Bath** (5×8 ft @ $8.00), both 
 
 ```bash
 pytest
-python benchmarks/bench_throughput.py --json-out benchmarks/last_result.json
+python benchmarks/bench_throughput.py --spaces 5000 --vertices 128 \
+  --json-out benchmarks/last_result.json
+python scripts/profile_engine.py          # cProfile reports in reports/profile
 ```
 
-Kernel speedup is **python_serial → c_batch** (measured on your machine; see JSON).  
-Do not invent a fixed “6.2×” — cite the number from `last_result.json`.
+Measured on an Apple M-series laptop (10 cores), 8 assembly sections:
+
+| Workload | Area kernel: Python → C++ | `estimate_project`: pure-Python serial → C++ | Pure-Python: serial → process pool |
+|---|---|---|---|
+| 5,000 spaces × 128 vertices | 510× | 5.3× | 2.8× |
+| 20,000 spaces × 256 vertices | 440× | 5.6× | 2.9× |
+
+With the C++ kernels built, the pool adds no end-to-end gain at these sizes:
+profiling shows most remaining time is parsing input polygons in the parent
+process, not geometry. Numbers vary by machine; CI publishes its own run.
+
+## CI
+
+`.github/workflows/ci.yml`:
+
+- **test**: pytest on Ubuntu / macOS / Windows; Ubuntu also runs the
+  PostgreSQL store tests against a `postgres:16` service.
+- **benchmark-profile**: throughput benchmark + cProfile reports, uploaded
+  as artifacts and summarized on the run page.
+- **ai-test-suggestions** (PRs, when the `AI_API_KEY` secret is set):
+  `scripts/suggest_tests.py` drafts tests for the diff, runs them, and posts
+  a report. Suggestions are never committed; they are reviewed by hand.
 
 ### 7. Engine API (quick check)
 
