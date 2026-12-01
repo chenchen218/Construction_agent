@@ -86,10 +86,6 @@ python -m workbench    # versions panel shows "Saved versions (PostgreSQL)"
 
 ---
 
-## Demo
-
-A ~2-minute walkthrough. The app opens with **Kitchen** (10×12 ft @ $3.50/sq ft)
-and **Bath** (5×8 ft @ $8.00/sq ft), both with 10% waste.
 
 ### 1. Estimate
 
